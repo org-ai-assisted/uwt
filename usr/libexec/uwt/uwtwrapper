@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -e
 
 ## Copyright (C) 2012 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
@@ -57,49 +57,22 @@
 
 ## style-ok: allow-exec -- transparent wrapper.
 
-set -o errexit
-set -o nounset
-set -o pipefail
-set -o errtrace
-shopt -s inherit_errexit
-shopt -s shift_verbose
-export LC_ALL=C
+## provides was_executed
+# shellcheck source=../../../../../kicksecure/helper-scripts/usr/libexec/helper-scripts/check_runtime.bsh
+source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/check_runtime.bsh || true
+if ! declare -F was_executed >/dev/null; then
+   printf '%s\n' "$0: ERROR: cannot source check_runtime.bsh!" >&2
+   exit 1
+fi
 
 # shellcheck source=../../../../../kicksecure/helper-scripts/usr/libexec/helper-scripts/strings.bsh
 source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/strings.bsh
 
-default_if_empty uwtwrapper_verbose ""
-default_if_empty uwtwrapper_parent ""
-default_if_empty uwtwrapper_zeroarg ""
-default_if_empty uwtwrapper_counter ""
-default_if_empty uwtwrapper_max ""
-default_if_empty uwtwrapper_global ""
-default_if_empty timeprivacy_global ""
-default_if_empty torsocks_bin "torsocks"
-default_if_empty uwtexec_bin "/usr/libexec/uwt/uwtexec"
-default_if_empty bindp_dispatch ""
-default_if_empty bindp_so ""
-default_if_empty bindp_interface ""
-default_if_empty fake_time ""
-default_if_empty privacy_time ""
-default_if_empty BIND_ADDR ""
-default_if_empty LD_PRELOAD ""
-default_if_empty TORSOCKS_LOG_LEVEL "1"
-default_if_empty UWT_DEV_PASSTHROUGH ""
-default_if_empty SCRIPTNAME_CLEANED ""
-
-if [ ! "${uwtwrapper_verbose}" = "" ]; then
-   if [ "${uwtwrapper_verbose}" -ge 1 ]; then
-      set -x
-   fi
-fi
-
-true "${0}: START"
-
 # shellcheck source=../../../../../kicksecure/helper-scripts/usr/libexec/helper-scripts/has.bsh
 source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/has.bsh
 
-SCRIPTNAME="$(basename -- "${BASH_SOURCE[0]}")"
+# shellcheck source=../../../../../kicksecure/helper-scripts/usr/libexec/helper-scripts/manage_lc_all_c.bsh
+source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/manage_lc_all_c.bsh
 
 error_handler() {
    printf '%s\n' "
@@ -111,8 +84,6 @@ error_handler() {
 "
    exit 1
 }
-
-trap error_handler ERR
 
 preparation() {
    declare -A -g timeprivacy
@@ -218,6 +189,11 @@ nested_protection() {
    fi
 }
 
+restore_caller_env() {
+   disable_lc_all_c
+   unset -v uwtwrapper_parent uwtwrapper_zeroarg uwtexec_bin UWT_DEV_PASSTHROUGH
+}
+
 variables() {
    local readlink_result bindp_use_item
 
@@ -226,6 +202,8 @@ variables() {
    ## https://forums.whonix.org/t/disable-torsocks-warning-spam/19084
    export TORSOCKS_LOG_LEVEL
 
+   ## set via default_if_empty (indirect assignment shellcheck cannot track)
+   # shellcheck disable=SC2154
    if [ "${UWT_DEV_PASSTHROUGH}" = "1" ]; then
       torsocks_bin=""
    fi
@@ -261,6 +239,7 @@ variables() {
          else
             true "${0}: No, uwtwrapper_parent ${uwtwrapper_parent} does not have a uwt wrapper script."
             true "${0}: Therefore, execute the target of the symlink for uwtwrapper_parent ${uwtwrapper_parent}."
+            restore_caller_env
             exec "${readlink_result}" "$@"
          fi
       fi
@@ -276,6 +255,7 @@ variables() {
          ## readlink_result example:
          ## gpg
          true "${0}: Therefore, execute readlink_result: ${readlink_result}."
+         restore_caller_env
          exec "${readlink_result}" "$@"
       fi
    else
@@ -347,6 +327,7 @@ https://www.kicksecure.com/wiki/Command-not-found"
       fi
       ## --ignore-installed is used, because the uwt wrapper (for example
       ## /usr/bin/aptitude) will already be installed.
+      restore_caller_env
       exec command-not-found --ignore-installed "${basename_uwtwrapper_parent}"
    fi
    if [ ! -x "${uwtwrapper_parent}.anondist-orig" ]; then
@@ -355,70 +336,111 @@ https://www.kicksecure.com/wiki/Command-not-found"
    fi
 }
 
-preparation "$@"
-source_config_folder "$@"
-parse_cmd "$@"
-nested_protection
-variables "$@"
-alternatives_support "$@"
-sanity_tests_general "$@"
+compute_dispatch() {
+   fake_time=""
+   privacy_time=""
 
-if [ "${bindp_dispatch}" = "true" ]; then
-   ## https://github.com/Kicksecure/bindp
-   ## https://forums.whonix.org/t/find-way-to-have-tor-ephermal-hidden-service-using-applications-in-whonix-workstation-bind-on-all-interfaces/18846
-   [ -n "${bindp_so}" ] || bindp_so="/usr/lib/libindp.so"
-   [ -n "${bindp_interface}" ] || bindp_interface="eth0"
-   ## TODO: IPv6
-   [ -n "${BIND_ADDR}" ] || BIND_ADDR="$(/sbin/ifconfig "${bindp_interface}" | grep -oP 'inet \K\S+')" || true
-   [ -n "${BIND_ADDR}" ] || BIND_ADDR="127.0.0.1"
-   LD_PRELOAD+=" ${bindp_so}"
-   ## The environment variable BIND_ADDR is used by bindp.
-   export BIND_ADDR
-   export LD_PRELOAD
-   ## uwtexec_bin may carry a wrapper plus its own arguments.
-   # shellcheck disable=SC2086
-   exec ${uwtexec_bin} "$@"
-fi
-
-## An application with no entry in the timeprivacy map is the normal case.
-if [ "${timeprivacy["${uwtwrapper_parent}"]-}" = "1" ]; then
-   fake_time="faketime"
-   privacy_time="$("time_privacy" -f ~"/.timeprivacy/${SCRIPTNAME_CLEANED}")"
-else
-   if [ "${timeprivacy_global}" = "1" ]; then
+   ## Slightly confusing dichotomy between fake_time and torsocks_bin.
+   ## fake_time: empty by default, only set here if needed.
+   ## torsocks_bin: set by default, can be unset here or by UWT_DEV_PASSTHROUGH.
+   if [ "${timeprivacy_global}" != "0" ] \
+      && [ "${timeprivacy["${uwtwrapper_parent}"]-}" != "0" ]; then
       fake_time="faketime"
       privacy_time="$("time_privacy")"
-   else
-      fake_time=""
-      privacy_time=""
    fi
-fi
 
-if [ "${uwtwrapper_global}" = "0" ]; then
-   if [ "${fake_time}" = "faketime" ]; then
-      # shellcheck disable=SC2086
-      exec "${fake_time}" "${privacy_time}" ${uwtexec_bin} "$@"
-   else
-      # shellcheck disable=SC2086
+   if [ "${uwtwrapper_global}" = "0" ] \
+      || [ "${uwtwrapper["${uwtwrapper_parent}"]-}" = "0" ]; then
+      torsocks_bin=""
+   fi
+}
+
+main() {
+   set -o errexit
+   set -o nounset
+   set -o pipefail
+   set -o errtrace
+   shopt -s inherit_errexit
+   shopt -s shift_verbose
+
+   enable_lc_all_c
+
+   default_if_empty uwtwrapper_verbose ""
+   default_if_empty uwtwrapper_parent ""
+   default_if_empty uwtwrapper_zeroarg ""
+   default_if_empty uwtwrapper_counter ""
+   default_if_empty uwtwrapper_max ""
+   default_if_empty uwtwrapper_global ""
+   default_if_empty timeprivacy_global ""
+   default_if_empty torsocks_bin "torsocks"
+   default_if_empty uwtexec_bin "/usr/libexec/uwt/uwtexec"
+   default_if_empty bindp_dispatch ""
+   default_if_empty bindp_so ""
+   default_if_empty bindp_interface ""
+   default_if_empty fake_time ""
+   default_if_empty privacy_time ""
+   default_if_empty BIND_ADDR ""
+   default_if_empty LD_PRELOAD ""
+   default_if_empty TORSOCKS_LOG_LEVEL "1"
+   default_if_empty UWT_DEV_PASSTHROUGH ""
+
+   ## set via default_if_empty (indirect assignment shellcheck cannot track)
+   # shellcheck disable=SC2154
+   if [ ! "${uwtwrapper_verbose}" = "" ]; then
+      if [ "${uwtwrapper_verbose}" -ge 1 ]; then
+         set -x
+      fi
+   fi
+
+   true "${0}: START"
+
+   SCRIPTNAME="$(basename -- "${BASH_SOURCE[0]}")"
+
+   trap error_handler ERR
+
+   preparation "$@"
+   source_config_folder "$@"
+   parse_cmd "$@"
+   nested_protection
+   variables "$@"
+   alternatives_support "$@"
+   sanity_tests_general "$@"
+
+   if [ "${bindp_dispatch}" = "true" ]; then
+      ## https://github.com/Kicksecure/bindp
+      ## https://forums.whonix.org/t/find-way-to-have-tor-ephermal-hidden-service-using-applications-in-whonix-workstation-bind-on-all-interfaces/18846
+      [ -n "${bindp_so}" ] || bindp_so="/usr/lib/libindp.so"
+      [ -n "${bindp_interface}" ] || bindp_interface="eth0"
+      ## REMINDER: IPv4 only. IPv6 support needs bindp (libindp.so) to gain
+      ## AF_INET6 handling first -- it hardcodes AF_INET and ignores non-AF_INET
+      ## sockets, so an IPv6 BIND_ADDR here would have no effect.
+      [ -n "${BIND_ADDR}" ] || BIND_ADDR="$(/sbin/ifconfig "${bindp_interface}" | grep -oP 'inet \K\S+')" || true
+      [ -n "${BIND_ADDR}" ] || BIND_ADDR="127.0.0.1"
+      LD_PRELOAD+=" ${bindp_so}"
+      ## The environment variable BIND_ADDR is used by bindp.
+      export BIND_ADDR
+      export LD_PRELOAD
+      disable_lc_all_c
+      ## uwtexec_bin may carry a wrapper plus its own arguments.
+      ## uwtexec_bin set via default_if_empty (indirect; shellcheck cannot track).
+      # shellcheck disable=SC2086,SC2154
       exec ${uwtexec_bin} "$@"
    fi
-fi
 
-if [ "${uwtwrapper["${uwtwrapper_parent}"]-}" = "0" ]; then
+   compute_dispatch
+
    if [ "${fake_time}" = "faketime" ]; then
+      disable_lc_all_c
+      ## torsocks_bin is empty when stream isolation is off.
       # shellcheck disable=SC2086
-      exec "${fake_time}" "${privacy_time}" ${uwtexec_bin} "$@"
+      exec "${fake_time}" "${privacy_time}" ${torsocks_bin} ${uwtexec_bin} "$@"
    else
+      disable_lc_all_c
       # shellcheck disable=SC2086
-      exec ${uwtexec_bin} "$@"
+      exec ${torsocks_bin} ${uwtexec_bin} "$@"
    fi
-fi
+}
 
-if [ "${fake_time}" = "faketime" ]; then
-   ## torsocks_bin will be empty if UWT_DEV_PASSTHROUGH is set.
-   # shellcheck disable=SC2086
-   exec "${fake_time}" "${privacy_time}" ${torsocks_bin} ${uwtexec_bin} "$@"
-else
-   # shellcheck disable=SC2086
-   exec ${torsocks_bin} ${uwtexec_bin} "$@"
+if was_executed "${BASH_SOURCE[0]}"; then
+   main "$@"
 fi
