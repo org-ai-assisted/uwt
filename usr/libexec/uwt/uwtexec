@@ -15,12 +15,17 @@
 ## style-ok: allow-exec -- this script exists ONLY to re-exec the wrapped
 ## program with argv[0] preserved.
 
+# shellcheck source=../../../../../kicksecure/helper-scripts/usr/libexec/helper-scripts/manage_lc_all_c.bsh
+source "${HELPER_SCRIPTS_PATH:-}"/usr/libexec/helper-scripts/manage_lc_all_c.bsh
+
 set -o errexit
 set -o nounset
 set -o pipefail
 set -o errtrace
 shopt -s inherit_errexit
 shopt -s shift_verbose
+
+enable_lc_all_c
 
 uwtwrapper_verbose="${uwtwrapper_verbose:-}"
 if [ -z "${uwtwrapper_zeroarg:-}" ]; then
@@ -44,4 +49,8 @@ true "$0: uwtwrapper_parent: ${uwtwrapper_parent}"
 
 ## Execute $uwtwrapper_parent.anondist-orig with the zeroth argument set to
 ## $uwtwrapper_zeroarg and the other arguments set to $@.
-exec -a "${uwtwrapper_zeroarg}" "${uwtwrapper_parent}.anondist-orig" "$@"
+zeroarg="${uwtwrapper_zeroarg}"
+parent="${uwtwrapper_parent}"
+unset -v uwtwrapper_zeroarg uwtwrapper_parent uwtexec_bin UWT_DEV_PASSTHROUGH
+disable_lc_all_c
+exec -a "${zeroarg}" "${parent}.anondist-orig" "$@"
